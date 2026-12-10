@@ -1,0 +1,24 @@
+# 排除 Windows 系统与临时文件
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# 脚本产物
+*.log
+*.tmp
+*.bak
+verify-venv-*/
+verify-uvvenv-*/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*~
+
+# 如果放了自己的机器专属数据，别提交
+local/
+private/
+*.local.md

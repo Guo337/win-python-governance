@@ -1,0 +1,218 @@
+# Windows Python 环境治理
+
+一套可复用的 Windows Python 环境整理方案：**单运行时、入口全通、护栏齐全、配置可自愈**。
+
+来自一份 2026-12 的实战记录，踩过的坑都写在反模式里，每条都有实测证据。
+
+---
+
+## 这份仓库回答什么问题
+
+| 问题 | 去哪看 |
+|---|---|
+| 我怎么知道自己的 Python 环境乱不乱？ | [`scripts/diagnose.ps1`](scripts/diagnose.ps1) |
+| 怎么整理？ | [`docs/02-治理教程.md`](docs/02-治理教程.md) |
+| 为什么 `py -3.13` 在 uv 环境里用不了？ | [`docs/02-治理教程.md`](docs/02-治理教程.md) 第 5 节 |
+| 整理好之后长期怎么维护、要不要自动更新？ | [`docs/04-更新策略.md`](docs/04-更新策略.md) |
+| 我写的提醒文档为什么智能体读不到？ | [`docs/01-让智能体看见你的文档.md`](docs/01-让智能体看见你的文档.md) |
+| 具体这台机器做了什么？ | [`docs/03-验收报告.md`](docs/03-验收报告.md) |
+| 给智能体的指令模板？ | [`templates/AGENTS.md`](templates/AGENTS.md) |
+
+---
+
+## 快速开始
+
+```powershell
+# 只读诊断，不改任何东西
+.\scripts\diagnose.ps1
+
+# 配置 pymanager（避免自动安装官方 CPython）
+.\scripts\configure-pymanager.ps1 -MajorMinor 3.13
+
+# 建立 py 桥接（让 py -3.13 可用）
+.\scripts\setup-py-bridge.ps1 -MajorMinor 3.13
+
+# 验证 17 项
+.\scripts\verify.ps1 -ExpectPyTag 3.13
+```
+
+四个脚本全部**幂等**，重复运行安全。
+
+> ⚠️ 执行前先看 [`docs/02-治理教程.md`](docs/02-治理教程.md) 第 4.0 节的铁律：
+> **动手前必须问用户哪些 venv 还在用、哪些 Python 可以卸载。**
+
+---
+
+## 核心问题
+
+Windows 上有三代 Python 入口并存：
+
+```mermaid
+graph TB
+    subgraph L1["第一代：解释器本体"]
+        A["python.exe"]
+    end
+    subgraph L2["第二代：版本选择器"]
+        B["py.exe（Python Launcher）"]
+    end
+    subgraph L3["第三代：安装管理器"]
+        C["py.exe（Python Install Manager）"]
+    end
+    B -.->|"取代"| C
+    A --> D[你的代码]
+    B --> A
+    C --> A
+```
+
+**第三代沿用了 `py` 这个命令名，但内部匹配规则和二代不一样。** 很多困惑源于此。
+
+具体地：`py` 用 PEP 514 注册表发现解释器，但**版本选择器只匹配核心公司名**。
+
+```python
+# pymanager/src/manage/tagutils.py
+CORE_COMPANY_NAMES = frozenset(map(str.casefold, ["CPython", "PythonCore", ""]))
+```
+
+而 uv 注册在 `Astral` 公司下（符合 PEP 514 礼节，不占官方 `PythonCore` 命名空间）。
+于是开箱状态：
+
+```text
+$ py -3.13 script.py
+[ERROR] No runtime installed that matches 3.13.
+        Try running "py install 3.13".
+```
+
+**这句提示是陷阱** —— 照做会装第二份 Python。解法见教程第 5 节（三个关键决定）。
+
+---
+
+## 脚本清单
+
+| 脚本 | 作用 | 会改东西吗 |
+|---|---|---|
+| [`diagnose.ps1`](scripts/diagnose.ps1) | 采集 12 类环境事实 | ❌ 只读 |
+| [`configure-pymanager.ps1`](scripts/configure-pymanager.ps1) | 写 `pymanager.json` | ✅ 配置文件 |
+| [`setup-py-bridge.ps1`](scripts/setup-py-bridge.ps1) | 建 PEP 514 桥接 | ✅ 注册表 `HKCU` |
+| [`verify.ps1`](scripts/verify.ps1) | 15 项健康检查 | ❌ 只读（临时建 venv 后删） |
+| [`update-uv.ps1`](scripts/update-uv.ps1) | **长期维护**：uv + Python 补丁版 + 桥接自愈 | ✅ 二进制与解释器 |
+
+`update-uv.ps1` 是交给计划任务的，支持：
+
+| 参数 | 作用 |
+|---|---|
+| （无） | 完整跑一遍：uv → 补丁版 → 旧版清理 → 桥接验证 |
+| `-DryRun` | 只报告将要做什么，不动任何东西 |
+| `-NoUvUpdate` / `-NoPythonUpgrade` | 单独跳过某一项 |
+| `-RepairVenvHome` | 把写死补丁号的 venv 改回 junction |
+| `-IndexUrl` | PyPI 镜像。**默认留空** → 用 pip.ini 的 `index-url`；两者都没有时日志会 `WARN` |
+| `-PythonMirror` | 解释器补丁的下载源。留空 = 官方 python-build-standalone（国内常不可达） |
+| `-PythonUpgradeTimeoutSec` | 升级超时，默认 180 秒 |
+
+镜像**不写死在脚本里**，因为每个人的可达源不同。三种传法：
+
+```powershell
+# 1) 命令行
+.\scripts\update-uv.ps1 -IndexUrl https://<your-pypi-mirror>/simple
+
+# 2) 计划任务动作里带上（推荐，改脚本不用重配）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
+  -File "%USERPROFILE%\.uv\update-uv.ps1" -IndexUrl https://<your-pypi-mirror>/simple
+
+# 3) 都不传，靠 pip.ini
+#    [global]
+#    index-url = https://<your-pypi-mirror>/simple
+```
+
+国内环境**必须**至少配一种 —— 官方 PyPI 可达性差，脚本会在日志里
+`WARN  no package index configured` 提醒。
+
+## 文档清单
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/01-让智能体看见你的文档.md`](docs/01-让智能体看见你的文档.md) | 提醒文档该放哪、怎么写才会被读到 |
+| [`docs/02-治理教程.md`](docs/02-治理教程.md) | 完整教程：诊断 → 决策 → 执行 → 验证 → 反模式 |
+| [`docs/03-验收报告.md`](docs/03-验收报告.md) | 一台真实机器的前后对比 |
+| [`docs/04-更新策略.md`](docs/04-更新策略.md) | 长期维护：五类对象各自的更新策略与编排 |
+| [`templates/AGENTS.md`](templates/AGENTS.md) | 可直接放进项目根的智能体指令模板 |
+
+### 治理 vs 维护
+
+| | 解决什么 | 何时做 |
+|---|---|---|
+| [`02-治理教程.md`](docs/02-治理教程.md) | 从乱到整齐（**一次性**） | 环境已经乱了 |
+| [`04-更新策略.md`](docs/04-更新策略.md) | 保持整齐（**长期**） | 治理完成之后 |
+
+---
+
+## 关键结论速览
+
+| 结论 | 证据 |
+|---|---|
+| uv 的 `Astral` 注册名与 pymanager 的版本匹配规则错配 | `tagutils.py` 的 `CORE_COMPANY_NAMES` |
+| 桥接必须指向 **junction** 而非版本目录 | uv 升级时重定向 junction，删除版本目录 |
+| `automatic_install: false` 是必须的 | 实测：零运行时状态下任何启动命令都会自动装最新版 |
+| 不要删全局 pip | 报错语义从"明确拒绝"退化为"像缺件" |
+| 不要做 `pip` → `uv pip` 别名 | 实测 `pip --version` / `pip download` 都会失败 |
+| `pythonw` 不能靠复制/改名 | PE 子系统不同；DLL 搜索基于 exe 目录 |
+| `uv cache size` 数字偏高 | uv 用硬链接把文件接进 venv，同一份字节多个名字 |
+| `uv self update` 没有 `--mirror`，`uv.toml` 的 `[[index]]` 也管不到它 | 实测其完整参数列表（见 [`docs/04-更新策略.md`](docs/04-更新策略.md) 第 2.1 节） |
+| `uv python upgrade` 会**并排安装**新补丁版并重指 junction，**不删旧版** | 实测升级后 `3.13.17` 仍占 63 MB |
+| venv 的 `pyvenv.cfg` 可能写死补丁号，导致升级后静默停滞 | 实测 7 个 venv 中 1 个写死（在无版本号 junction 存在之前创建） |
+| 基础设施自动更新，行为相关的更新手动 | 补丁版含安全修复该自动；次版本和依赖必须人看 diff |
+| 提醒文档放在用户目录 = 智能体读不到 | 实测 `%APPDATA%\Code\User\prompts` 为空时无人加载 |
+| PowerShell 脚本必须存 UTF-8 **with BOM** | 无 BOM 时中文被按 GBK 解码，破坏引号配对 |
+
+---
+
+## 适用性
+
+- ✅ Windows 10（实测 22H2 / Build 19045）
+- ✅ uv 0.13.x + Python Install Manager 26.x
+- ⚠️ 脚本用 Windows PowerShell 5.1 语法编写，PowerShell 7 也能跑
+- ⚠️ `setup-py-bridge.ps1` 只处理 `x86_64` 平台；ARM64 需改路径模板
+- ⚠️ `update-uv.ps1` 覆盖 7 个 venv 的实测，`pyvenv.cfg` 扫描深度为 4 层
+
+---
+
+## 声明
+
+### 关于 AI 生成
+
+本仓库的**全部内容**（文档、脚本、分析、结论）由 **AI 助手生成**，
+基于 2026-12-10 在**一台真实 Windows 10 22H2（Build 19045.7940）机器**上的实操记录整理。
+
+- 所有"实测"结论都来自真实的命令输出，不是推测
+- 但**没有在其他机器、其他版本组合上验证过**
+- 涉及注册表、卸载、删除的操作，**执行前请自行审查脚本**
+
+### 无许可证
+
+本仓库**不附带任何开源许可证**。这意味着默认适用著作权法，
+保留所有权利（All rights reserved）。
+
+你可以阅读、学习、参考。如需在其他项目中使用代码片段，
+请自行判断并承担风险。
+
+### 无担保
+
+脚本按"原样"提供，不提供任何明示或暗示的担保。
+
+`setup-py-bridge.ps1` 和 `configure-pymanager.ps1` 会**修改 Windows 注册表和配置文件**。
+虽然都做了幂等和备份设计，但**请务必**：
+
+1. 先跑 `diagnose.ps1` 了解现状
+2. 读懂脚本要做什么
+3. 在可以回滚的环境中先试
+
+因使用本仓库内容造成的任何损失，作者不承担责任。
+
+### 第三方提及
+
+文中引用了 `astral-sh/uv` 和 `python/pymanager` 的源码片段与 issue，
+用于说明技术原理，遵循其各自许可（Apache-2.0 / MIT）。
+本项目与 Astral、Python Software Foundation、Microsoft 均无关联。
+
+---
+
+*基于 Windows 10 22H2 (19045.7940) + uv 0.13.13 + pymanager 26.5 的实测 · 2026-12*
