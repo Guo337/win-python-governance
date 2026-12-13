@@ -134,7 +134,10 @@ $ py -3.13 script.py
 .\scripts\update-uv.ps1 -IndexUrl https://<your-pypi-mirror>/simple
 
 # 2) 计划任务动作里带上（推荐，改脚本不用重配）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
+#    经 wscript + run-hidden.vbs 隐藏启动（见 win-pi-maintenance 仓库）：
+#    -WindowStyle Hidden 是"先建窗再隐藏"，会闪窗抢焦点；VBS 的 Run(cmd,0,True)
+#    让控制台从创建起就隐藏，且透传退出码。
+wscript.exe //B //Nologo "<仓库>\run-hidden.vbs" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
   -File "%USERPROFILE%\.uv\update-uv.ps1" -IndexUrl https://<your-pypi-mirror>/simple
 
 # 3) 都不传，靠 pip.ini
