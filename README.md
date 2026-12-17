@@ -207,6 +207,9 @@ wscript.exe //B //Nologo "<仓库>\run-hidden.vbs" powershell.exe -NoProfile -Ex
 
 ---
 
+## 许可证
+本项目采用 [MIT License](LICENSE) 开源。
+
 ## 声明
 
 ### 关于 AI 生成
