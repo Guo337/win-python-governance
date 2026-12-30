@@ -1,84 +1,133 @@
 # Windows Python governance with uv
 
-Scripts and guidance for diagnosing and maintaining a Windows Python setup managed by uv. The project helps keep interpreter selection predictable, connect Python Install Manager (`py`) to a uv-managed runtime, and avoid accidental duplicate installations.
+This repository contains diagnostics and maintenance scripts for a Windows
+Python setup managed by uv. Its scripts inspect interpreter resolution,
+configure the Python Install Manager (`py`) bridge, and maintain uv's
+standalone executables and selected Python patch release.
 
-This is a Windows environment-maintenance toolkit, not a cross-platform Python installer. Read the relevant guide before running scripts that change the registry or user configuration.
+The scripts are not a general-purpose Python installer. Read the relevant
+guide before changing user configuration or registry entries.
 
-## Start here
+## Start with inspection
 
 ```powershell
-# Read-only inspection; skips the full-disk executable scan.
+# Read-only inventory; omit the potentially slow full-disk executable scan.
 .\scripts\diagnose.ps1 -SkipFullDiskScan
+
+# Run the environment checks for the intended Python tag.
+.\scripts\verify.ps1 -ExpectPyTag 3.13 -SkipVenvScan
 ```
 
-Then read [`docs/02-治理教程.md`](docs/02-治理教程.md) before changing the environment. When the existing uv runtime and target Python version are understood, the setup scripts can be used explicitly:
+Read [`docs/02-治理教程.md`](docs/02-治理教程.md) before changing an existing
+environment. The setup scripts below have distinct side effects:
 
-```powershell
-# Only if the requested runtime is not installed yet.
-uv python install 3.13 --default
-
-# Configure the Python Install Manager's default version and install policy.
-.\scripts\configure-pymanager.ps1 -MajorMinor 3.13
-
-# Register the uv-managed interpreter for `py -3.13`.
-.\scripts\setup-py-bridge.ps1 -MajorMinor 3.13
-
-# Run the checks for the selected tag.
-.\scripts\verify.ps1 -ExpectPyTag 3.13
-```
-
-`configure-pymanager.ps1 -Show` displays the current configuration without writing it. `setup-py-bridge.ps1` requires the requested uv-managed junction to exist; it does not install Python. It supports `-Force` to replace an otherwise valid registration. Review the proposed version before running either script.
+| Script | Effect |
+|---|---|
+| `scripts/configure-pymanager.ps1` | Writes the current user's `pymanager.json`; `-Show` is read-only. |
+| `scripts/setup-py-bridge.ps1` | Writes a per-user PEP 514 registration under `HKCU`. |
+| `scripts/verify.ps1` | Runs checks and creates/removes temporary virtual environments. |
+| `scripts/update-uv.ps1` | Updates standalone uv binaries, may upgrade or uninstall uv-managed Python patch releases, and repairs the `py` bridge. |
 
 ## Updating uv and Python
 
-The repository includes [`scripts/update-uv.ps1`](scripts/update-uv.ps1). It updates the standalone `uv`, `uvx`, and `uvw` executables from the uv wheel, then can upgrade the configured Python patch release. Before replacing binaries, it validates their versions and Authenticode signatures and requires the signer to match the installed `uv.exe`; it also keeps rollback copies during replacement.
+`scripts/update-uv.ps1` maintains `uv.exe`, `uvx.exe`, and `uvw.exe` in
+`%USERPROFILE%\.local\bin`. It downloads the uv wheel with `pip download`.
+When the wheel is newer, it extracts the three executables, verifies their
+reported version and Authenticode signatures, then replaces the installed
+files. If the installed version is already current, it does not replace the
+files. The wheel is a download source; the script does not install uv into
+`site-packages`.
 
-Preview the normal update path without installing updates:
+The script can also upgrade one Python patch line (default `3.13`). Before
+doing so, it scans for virtual environments whose `pyvenv.cfg` points directly
+to a patch-version directory. If any are found, it skips the interpreter
+upgrade unless `-RepairVenvHome` was explicitly supplied. After the Python
+upgrade command succeeds and the updated junction is readable, it removes
+older patch releases of that same minor line through `uv python uninstall`,
+then checks the `CPython\3.13` registry bridge against the versionless uv
+junction.
+
+Preview without downloading or changing installed state:
 
 ```powershell
 .\scripts\update-uv.ps1 -DryRun
 ```
 
-Useful parameters:
+`-DryRun` still writes the log, reads the configured paths, and runs a
+read-only `py` path check. It does not replace uv, upgrade/uninstall Python,
+rewrite `pyvenv.cfg`, or write the registry.
+
+Important parameters:
 
 | Parameter | Purpose |
 |---|---|
-| `-DryRun` | Log planned work without updating binaries, Python, registry, or virtual environments; still logs and performs a read-only `py` path check |
-| `-NoUvUpdate` / `-NoPythonUpgrade` | Skip one update phase |
-| `-RepairVenvHome` | Explicitly repoint virtual environments that pin a Python patch directory to the stable junction |
-| `-VenvScanRoots` | Add directories to scan for patch-pinned virtual environments |
-| `-VenvScanDepth` | Set the scan depth (1–32; default 4) |
-| `-IndexUrl` | Select the package index used to download the uv wheel |
-| `-PythonMirror` | Select the source used by `uv python upgrade` |
-| `-PythonVersion` | Select the Python major/minor line for patch upgrades (default `3.13`) |
-| `-PythonUpgradeTimeoutSec` | Set the interpreter-upgrade timeout (default 180 seconds) |
+| `-NoUvUpdate` / `-NoPythonUpgrade` | Disable one update phase. |
+| `-RepairVenvHome` | Explicitly repoint discovered patch-pinned uv venvs to their versionless junctions. This edits `pyvenv.cfg`. |
+| `-VenvScanRoots` | Add roots to the default `%USERPROFILE%` scan. |
+| `-VenvScanDepth` | Set recursive scan depth from 1 to 32; default 4. |
+| `-IndexUrl` | Override the package index used for the uv wheel download. |
+| `-PythonMirror` | Pass the source mirror to `uv python upgrade`. |
+| `-PythonVersion` | Select the Python major/minor line for interpreter upgrades; default `3.13`. |
+| `-PythonUpgradeTimeoutSec` | Set the interpreter command timeout; default 180 seconds. |
 
-Without `-IndexUrl`, the script uses pip configuration. If neither an explicit URL nor a configured index is found, it warns and falls back to pip's default index. `-PythonMirror` is optional; without it, uv uses its default Python download source. The script does not register a scheduled task; scheduling and update policy are covered in [`docs/04-更新策略.md`](docs/04-更新策略.md).
+With no `-IndexUrl`, pip uses its own configuration and may fall back to the
+default PyPI index. The script emits a warning when its configuration check
+finds no index URL. With no `-PythonMirror`, uv uses its default Python
+download source. Mirror settings belong in the task arguments or local pip
+configuration, not in the script.
 
-## Script reference
+The update script does **not** register or change a scheduled task. Task
+registration and timing are external to this repository's updater.
 
-| Script | Use |
+## Results and logs
+
+Log: `%USERPROFILE%\.uv\logs\auto-update.log`. If it exceeds 512 KB, the script
+retains the most recent 500 lines.
+
+| Marker | Meaning |
 |---|---|
-| [`scripts/diagnose.ps1`](scripts/diagnose.ps1) | Read-only inventory of Python commands, runtimes, registry entries, virtual environments, and related settings. `-SkipFullDiskScan` skips the slow executable scan. |
-| [`scripts/configure-pymanager.ps1`](scripts/configure-pymanager.ps1) | Show or update the user-level `pymanager.json` settings. |
-| [`scripts/setup-py-bridge.ps1`](scripts/setup-py-bridge.ps1) | Create a per-user PEP 514 registration that points to a uv junction. |
-| [`scripts/verify.ps1`](scripts/verify.ps1) | Run environment checks; it may create and remove a temporary virtual environment. |
-| [`scripts/update-uv.ps1`](scripts/update-uv.ps1) | Maintain uv executables, Python patch releases, virtual-environment references, and the `py` bridge. |
+| `OK` | uv is already current, uv was upgraded, or the Python patch check completed. Read the full line for the specific result. |
+| `SKIP` | A phase was disabled, a pinned venv blocked interpreter upgrade, or the configured Python junction was absent. Some `SKIP` outcomes return exit code 0. |
+| `WARN` | A recoverable condition was reported, including an unsuccessful or timed-out Python upgrade. These cases can still leave the overall exit code at 0. |
+| `FAIL` | uv download/validation/replacement failed, a required command was unavailable, or bridge repair/verification failed. |
+| `DRYRUN` | The script described an action without applying it. |
+| `BRIDGE` | Bridge repair or end-to-end `py` path verification. |
+| `FIX` / `CLEAN` | A venv home was rewritten or an older interpreter was uninstalled. |
 
-The setup bridge script currently uses the `x86_64` uv directory layout. Other architectures need an appropriate path template.
+Do not use `LastTaskResult = 0` alone as proof that every phase updated
+successfully. In particular, inspect `WARN` and `SKIP` lines for Python
+interpreter work.
+
+## Update policy
+
+- Automate the uv standalone binaries and security patch releases within the
+  selected Python minor line.
+- Do not automatically upgrade Python to a new minor line or upgrade project
+  dependencies. Review code and lockfile changes separately.
+- Do not silently modify venv configuration. `-RepairVenvHome` is an explicit
+  opt-in.
+- Do not delete interpreter directories directly. The updater delegates old
+  patch removal to `uv python uninstall`.
+
+The implementation and operational policy are described in
+[`docs/04-更新策略.md`](docs/04-更新策略.md). Its current source-level limits
+are documented there, including the best-effort nature of rollback and
+warning-only Python upgrade failures.
 
 ## Guides
 
-- [`docs/02-治理教程.md`](docs/02-治理教程.md): diagnose, decide, make changes, and verify.
-- [`docs/03-验收报告.md`](docs/03-验收报告.md): recorded validation results for one environment; not a guarantee for other machines.
-- [`docs/04-更新策略.md`](docs/04-更新策略.md): what updates are automated, safeguards, and task-scheduling guidance.
-- [`docs/01-让智能体看见你的文档.md`](docs/01-让智能体看见你的文档.md): where to place repository guidance for coding agents.
+- [`docs/02-治理教程.md`](docs/02-治理教程.md): inspect and configure a Windows
+  Python environment.
+- [`docs/03-验收报告.md`](docs/03-验收报告.md): historical results for one
+  machine; not a live status report.
+- [`docs/04-更新策略.md`](docs/04-更新策略.md): updater behavior, safeguards,
+  scheduling, and failure handling.
+- [`docs/01-让智能体看见你的文档.md`](docs/01-让智能体看见你的文档.md):
+  repository guidance for coding agents.
 
-## Compatibility and safety
+## Compatibility
 
-- Windows PowerShell 5.1. Validation results in `docs/03-验收报告.md` apply to the documented Windows 10 setup; validate other environments separately.
-- `diagnose.ps1` is read-only. `verify.ps1` may create and remove a temporary environment.
-- `configure-pymanager.ps1` changes the user configuration; `setup-py-bridge.ps1` changes `HKCU`.
-- `update-uv.ps1` changes user-installed executables and may install or uninstall uv-managed Python patch releases. Use `-DryRun` first when reviewing behavior.
-- These scripts are designed for a uv-managed setup. Do not run cleanup or uninstall operations until diagnostics and the governance guide confirm what owns each Python installation.
-
+The PowerShell scripts target Windows PowerShell 5.1. The bridge template
+currently expects uv's `x86_64` directory layout and the `CPython\3.13` tag.
+Changing `-PythonVersion` does not change that bridge tag; review the
+implementation before using another Python minor line.

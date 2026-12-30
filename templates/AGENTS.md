@@ -91,7 +91,7 @@ py list
 
 | 检查 | 期望 |
 |---|---|
-| `py list` | 2 行：`CPython\3.13`（带 `*`）和 `Astral\CPython3.13.18` |
+| `py list` | 显示 `CPython\3.13`（带 `*`）和 uv 注册的补丁版本；补丁号会随更新变化 |
 | `CPython\3.13\InstallPath` 默认值 | 以 `cpython-3.13-windows-x86_64-none` 结尾（**无补丁号**） |
 | `py -3.13.18` | **应报错**（有意设计：若可用，升级后会跑新版却声称旧版） |
 | 全局 `pip install x` | 报 `externally-managed-environment` |
@@ -99,39 +99,45 @@ py list
 
 ---
 
-## 自愈机制
+## 更新任务
 
-`%USERPROFILE%\.uv\update-uv.ps1` 每周日 03:30 由计划任务 `uv Self Auto Update` 运行：
+本机的 `uv Self Auto Update` 任务每周日约 03:30 运行，使用当前用户的
+Limited token，执行上限为 30 分钟。任务动作通过共享的
+`%USERPROFILE%\texlive\run-hidden.vbs` 启动 `%USERPROFILE%\.uv\update-uv.ps1`，
+并从任务参数传入 `-IndexUrl`。更新脚本本身不创建或修改计划任务；修改
+任务参数、时间或启动器时应直接检查 Task Scheduler 中保存的动作。
 
-1. 从 PyPI 更新 uv 二进制（轮子走镜像，不依赖 GitHub）
-2. **升级 Python 补丁版**（如 3.13.17 → 3.13.18），升级前先扫描是否有 venv
-   把补丁号写死；有就跳过并列出来，不硬升
-3. 清理被取代的旧补丁版（`uv python uninstall`，每个约 60 MB）
-4. **校验 `CPython\3.13` 桥接**，断链自动重建、悬空自动删除
-5. 检查 `py` 解析出的路径是否在 uv 目录内（防官方 CPython 混入）
+更新器按顺序维护以下对象：
 
-日志：`%USERPROFILE%\.uv\logs\auto-update.log`
+1. 从 uv wheel 提取 `uv.exe`、`uvx.exe`、`uvw.exe`，核对版本和
+   Authenticode 签名后再替换。
+2. 扫描 venv 后，尝试升级配置的 Python 补丁版本。发现 venv 固定到补丁
+   目录时会 `SKIP`；只有显式传入 `-RepairVenvHome` 才会改写其 `home`。
+3. `uv python upgrade` 返回成功且目标 junction 可读后，通过 `uv python uninstall` 清理同一主次版本的旧补丁目录。
+4. 检查并修复 `CPython\3.13` 桥接，最后验证 `py` 实际返回的完整解释器路径。
 
-**镜像不在脚本里**。`-IndexUrl` 默认留空时用 pip.ini 的 `index-url`，
-两者都没配会 `WARN`。手动跑要带镜像：
+日志：`%USERPROFILE%\.uv\logs\auto-update.log`。未指定 `-IndexUrl` 时，
+pip 使用本机配置；若找不到已知 index 配置，脚本会提示可能回退到默认
+PyPI。`-PythonMirror` 是另一个独立参数，用于 Python 解释器下载。不要把
+个人镜像写进通用脚本。
 
-```powershell
-%USERPROFILE%\.uv\update-uv.ps1 -IndexUrl https://<your-pypi-mirror>/simple
-```
+注意：venv 守卫的 `SKIP`、Python 升级失败或超时的 `WARN` 可能仍让整个
+脚本以 0 退出。任务结果码为 0 不等于 Python 补丁一定更新；检查日志。
+此外，当前 uv 替换逻辑只在逐个替换期间失败时尝试回滚；替换完后版本复核
+不符时会记 `FAIL`，但不会恢复快照。出现 `FAIL` 时先确认三个 uv 可执行
+文件的版本和签名。
 
-**不要**往脚本里硬编码镜像地址 —— 那是环境配置，应放在计划任务参数或 pip.ini。
-
-如果桥接被误删，**等一次周任务**或手动跑：
+桥接被移除且 3.13 junction 仍存在时，可用仓库脚本重建：
 
 ```powershell
 .\scripts\setup-py-bridge.ps1 -MajorMinor 3.13
 ```
 
-如果日志出现 `SKIP  interpreter upgrade: N venv(s) pin a patch version`，
-说明有 venv 把补丁号写死了，需要你确认后跑：
+若 venv 守卫阻止补丁升级，先查看日志列出的每个 venv，再分别决定是否执行：
 
 ```powershell
-%USERPROFILE%\.uv\update-uv.ps1 -RepairVenvHome
+& "$env:USERPROFILE\.uv\update-uv.ps1" -DryRun -RepairVenvHome
+& "$env:USERPROFILE\.uv\update-uv.ps1" -RepairVenvHome
 ```
 
 ---

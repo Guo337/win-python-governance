@@ -1,35 +1,14 @@
-﻿# Keep the uv binary and the CPython patch release up to date without relying
-# on GitHub being reachable.
+﻿# Maintain the user's standalone uv binaries, Python patch line, and py bridge.
+# Task registration is managed separately; output is written to the uv log.
 #
-# uv binary: `uv self update` can only fetch from github.com. The same binaries
-# ship in the `uv` wheel on PyPI, published by Astral and byte-identical (same
-# SHA256, same Authenticode signature) to the standalone build, so the wheel is
-# used purely as a transport. The executables stay in %USERPROFILE%\.local\bin,
-# which keeps uv's own `self update` working for manual use.
-#
-# Interpreter: `uv python upgrade` supports --mirror, but it installs the new
-# patch alongside the old one and only retargets the versionless junction, so
-# superseded patches are cleaned up afterwards.
-#
-# Runs unattended from Task Scheduler; output appended to ~/.uv/logs/auto-update.log
-#
-# -DryRun            report what would change, make no system changes (still logs)
-# -NoUvUpdate        skip the uv binary update
-# -NoPythonUpgrade   skip the interpreter patch upgrade
-# -RepairVenvHome    rewrite venvs that pin a patch version to the junction
-# -VenvScanRoots     additional roots to scan for patch-pinned virtual environments
-# -VenvScanDepth     recursive search depth for each venv scan root (default: 4)
-#
-# -IndexUrl / -PythonMirror are left empty by default, which means "whatever
-# pip / uv are configured to use". In mainland China the default PyPI is slow or
-# unreachable, so pass a mirror explicitly:
-#
-#   -IndexUrl     https://<pypi-mirror-host>/simple
-#   -PythonMirror https://<python-build-standalone-mirror>
-#
-# Example Task Scheduler action:
-#   powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
-#     -File "%USERPROFILE%\.uv\update-uv.ps1" -IndexUrl <your-mirror>
+# -DryRun             Preview actions; the log and read-only py check still run.
+# -NoUvUpdate         Skip the standalone uv binaries.
+# -NoPythonUpgrade    Skip the interpreter patch update.
+# -RepairVenvHome     Allow rewriting discovered venv home paths.
+# -VenvScanRoots      Add roots to the default venv scan.
+# -VenvScanDepth      Scan depth for each root (default 4).
+# -IndexUrl           pip index for downloading the uv wheel.
+# -PythonMirror       uv mirror for Python downloads.
 
 param(
     [string]$IndexUrl     = "",
@@ -46,8 +25,7 @@ param(
 )
 
 function Get-PipConfigIndexes {
-    # Whatever pip itself would use, so a missing -IndexUrl can be reported as
-    # "no mirror at all" rather than silently landing on the default PyPI.
+    # Heuristically inspect common pip settings for the warning below.
     $sources = @()
     $files = @()
     if ($env:PIP_CONFIG_FILE) { $files += $env:PIP_CONFIG_FILE }
@@ -82,7 +60,7 @@ $exeNames   = @("uv.exe", "uvx.exe", "uvw.exe")
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-# Task Scheduler starts with a minimal environment, so rebuild PATH first.
+# Rebuild PATH for child processes launched by Task Scheduler.
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
             [Environment]::GetEnvironmentVariable("Path", "User")
 
@@ -93,8 +71,7 @@ function Write-Log([string]$Text) {
 
 function Write-LogFile([string]$Path) {
     if (-not (Test-Path $Path)) { return }
-    # Native tools on a Chinese Windows write stderr in the ANSI code page, so
-    # decode with the system default rather than UTF-8.
+    # Decode redirected native output with the active Windows code page.
     foreach ($line in (Get-Content $Path -Encoding Default -ErrorAction SilentlyContinue)) {
         if ($line -match '^\s*$') { continue }
         Write-Log "  $line"
@@ -118,13 +95,12 @@ function Compare-Version([string]$A, [string]$B) {
     return 0
 }
 
-# Returns the process exit code: 0 = up to date or upgraded, 1 = left untouched.
+# Return 0 for a completed or skipped binary update; return 1 on update failure.
 function Invoke-UvUpdate {
     try {
         return Invoke-UvUpdateCore
     } catch {
-        # Any terminating error (a locked file during the snapshot, a failed
-        # move, an I/O error) must surface as a failure, never as exit 0.
+        # Surface unexpected terminating errors to Task Scheduler.
         Write-Log "FAIL  unexpected error: $($_.Exception.Message)"
         return 1
     }
@@ -150,17 +126,8 @@ function Invoke-UvUpdateCore {
         $dlOut = Join-Path $tmp "pip.out"
         $dlErr = Join-Path $tmp "pip.err"
 
-        # `pip download` only fetches, it never installs, so the interpreter's
-        # PEP 668 marker is not in the way.
-        #
-        # Start-Process is used instead of `&` so pip's stderr lands in the log
-        # as plain text; piping a native command through PowerShell wraps every
-        # stderr line in a NativeCommandError record with source-formatted
-        # noise around it.
-        #
-        # No --index-url at all when $IndexUrl is empty: pip then falls back to
-        # its own configuration (pip.ini), which is the sane default when the
-        # operator has already configured a mirror system-wide.
+        # Download the wheel without installing it into the selected interpreter.
+        # Omit --index-url when unspecified so pip applies its own configuration.
         $argLine = '-m pip download uv --no-deps --no-cache-dir'
         if ($IndexUrl) { $argLine += ' --index-url ' + $IndexUrl }
         $argLine += ' -d "' + $tmp + '"'
@@ -170,8 +137,7 @@ function Invoke-UvUpdateCore {
                               -RedirectStandardError $dlErr
         $dlCode = $proc.ExitCode
 
-        # Always keep pip's report in the log: it names the indexes it actually
-        # used, which is how a fallback to pip.ini's extra-index becomes visible.
+        # Keep pip's output so the log shows which indexes it actually used.
         Write-LogFile $dlOut
         Write-LogFile $dlErr
 
@@ -221,8 +187,7 @@ function Invoke-UvUpdateCore {
             $zip.Dispose()
         }
 
-        # The staged binary must report the wheel's version and carry a valid
-        # signature from the currently installed uv publisher.
+        # Require the staged uv version to match the wheel's version.
         $stagedVersion = Get-UvVersion (Join-Path $tmp "uv.exe")
         if ($stagedVersion -ne $available) {
             Write-Log "FAIL  staged uv reports '$stagedVersion', wheel claims '$available'; aborting"
@@ -242,9 +207,7 @@ function Invoke-UvUpdateCore {
         }
         Write-Log "  signature and signer match installed uv.exe; staged version verified"
 
-        # Snapshot the current binaries so a partial replacement can be undone;
-        # ending up with uv 0.13.13 and uvx 0.13.5 would be worse than staying
-        # on the old release.
+        # Keep a temporary copy for best-effort recovery if a file replacement fails.
         $backup = Join-Path $tmp "backup"
         New-Item -ItemType Directory -Force -Path $backup | Out-Null
         foreach ($name in $exeNames) {
@@ -266,9 +229,7 @@ function Invoke-UvUpdateCore {
                           -Force -ErrorAction Stop
                 $replaced += $name
             } catch {
-                # Windows keeps a running executable locked, so the replace
-                # fails while something is using uv. Do not retry - the lock
-                # would still be there.
+                # A running executable may be locked; report the failed replacement.
                 Write-Log "FAIL  cannot replace $name : $($_.Exception.Message)"
                 foreach ($done in $replaced) {
                     try {
@@ -298,18 +259,7 @@ function Invoke-UvUpdateCore {
     }
 }
 
-# --- py <-> uv bridge health ------------------------------------------------
-#
-# `py` resolves runtimes through PEP 514, but pymanager only matches version
-# strings against the "core" company names (CPython / PythonCore / empty) -
-# see CORE_COMPANY_NAMES in pymanager's src/manage/tagutils.py. uv registers
-# itself under the `Astral` company, so out of the box `py -3.13` fails and the
-# error message nudges you into installing a second, official CPython.
-#
-# ~\.uv\README.md explains the hand-written bridge that closes that gap. This
-# function keeps it honest: the registration must point at the version-less
-# junction so a uv patch upgrade needs no edit, while a junction that vanished
-# would otherwise leave `py` failing with 0x80070003.
+# Repair the per-user PEP 514 registration and verify the interpreter selected by py.
 
 $bridgeCompany = "CPython"
 $bridgeTag     = "3.13"
@@ -318,8 +268,7 @@ $bridgeRoot    = Join-Path $env:APPDATA "uv\python"
 $managerConfig = Join-Path $env:APPDATA "Python\pymanager.json"
 
 function Get-UvJunction {
-    # uv puts a cpython-<major.minor>-<platform> junction next to each versioned
-    # directory. Only those survive a patch upgrade, so only those are usable.
+    # Select versionless uv junctions, not patch-version directories.
     if (-not (Test-Path $bridgeRoot)) { return @() }
     return @(
         Get-ChildItem $bridgeRoot -Directory -Force -ErrorAction SilentlyContinue |
@@ -413,7 +362,7 @@ function Repair-PyBridge {
         }
     }
 
-    # Prove end to end that `py` resolves to this exact junction executable.
+    # Verify py resolves to the expected junction executable.
     $exe = ((& py -c "import sys;print(sys.executable)" 2>&1) | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $exe) {
         Write-Log "WARN  'py' does not launch: $exe"
@@ -429,18 +378,8 @@ function Repair-PyBridge {
     return 0
 }
 
-# --- interpreter patch upgrade ----------------------------------------------
-#
-# Patch releases carry security fixes, so staying current matters. But an
-# upgrade deletes the old versioned directory, and a venv records the
-# interpreter it was built against in pyvenv.cfg `home`. Two shapes exist:
-#
-#   home = ...\cpython-3.13-windows-x86_64-none     <- junction, survives
-#   home = ...\cpython-3.13.17-windows-x86_64-none  <- pinnned, breaks
-#
-# venvs created while the versionless junction exists get the safe shape; ones
-# created before it existed (or with an explicit patch version) pin the patch
-# number and would break. So: scan first, upgrade only when nothing pins.
+# Inspect venv home paths before upgrading: a patch-pinned venv can keep using
+# an older interpreter after the corresponding directory is removed.
 
 function Get-PinnedVenvs {
     $pinned = @()
@@ -532,8 +471,7 @@ function Update-PythonInterpreter {
             }
         }
         if (@($pinned).Count -gt 0) {
-            # Refusing is the point: an upgrade would delete the interpreter
-            # these venvs point at, and they would fail with a missing DLL.
+            # Do not remove an interpreter directory still referenced by a venv.
             Write-Log "SKIP  interpreter upgrade: $(@($pinned).Count) venv(s) pin a patch version"
             foreach ($p in $pinned) {
                 Write-Log "        $($p.Venv)"
@@ -575,8 +513,7 @@ function Update-PythonInterpreter {
     }
     $code = $res.ExitCode
 
-    # Opportunistic: a mirror hiccup must not turn a good uv update into a
-    # failed task. Report it as WARN and let the next run retry.
+    # Python upgrades are best-effort; report a failed attempt and retry later.
     if ($code -ne 0) {
         Write-Log "WARN  interpreter upgrade returned $code; left as-is, will retry next run"
         return 0
@@ -601,13 +538,7 @@ function Update-PythonInterpreter {
     return 0
 }
 
-# uv installs the new patch next to the old one and only retargets the
-# junction, so every upgrade leaves the previous patch behind (~60 MB each).
-# Removing it needs `uv python uninstall` rather than a plain delete, so uv's
-# own bookkeeping stays consistent.
-# Start-Process with redirection leaves ExitCode empty in Windows PowerShell
-# 5.1 unless -Wait is used, and -Wait cannot enforce a deadline. Driving the
-# Process object directly gives both a real exit code and a timeout.
+# Run uv commands with captured output, an explicit timeout, and a real exit code.
 function Invoke-UvCommand {
     param([string[]]$Arguments, [int]$TimeoutSec = 180)
 
@@ -626,8 +557,7 @@ function Invoke-UvCommand {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     $null = $proc.Start()
-    # Read both streams asynchronously, otherwise a full pipe buffer would
-    # block the child forever.
+    # Drain both streams concurrently to avoid blocking on a full pipe.
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
 
@@ -712,17 +642,15 @@ if ($NoUvUpdate) {
     $result = Invoke-UvUpdate
 }
 
-# Run the interpreter upgrade before the bridge check: uv is what moves the
-# junction, so the bridge must be verified against the post-upgrade state.
+# Update the interpreter before checking the bridge that points to its junction.
 $pyResult = Update-PythonInterpreter
 if ($pyResult -ne 0 -and $result -eq 0) { $result = $pyResult }
 
-# Checked after the update, because a uv upgrade is exactly what can move the
-# junction the bridge depends on.
+# Check the bridge against the post-update junction state.
 $bridgeResult = Repair-PyBridge
 if ($bridgeResult -ne 0 -and $result -eq 0) { $result = $bridgeResult }
 
-# Trim the log so it cannot grow without bound.
+# Retain a bounded tail when the log exceeds the size limit.
 if ((Get-Item $logFile).Length -gt 512KB) {
     $tail = Get-Content -Path $logFile -Tail 500
     Set-Content -Path $logFile -Value $tail -Encoding UTF8
