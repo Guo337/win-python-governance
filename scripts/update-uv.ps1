@@ -106,6 +106,48 @@ function Invoke-UvUpdate {
     }
 }
 
+function Restore-UvSnapshot {
+    param(
+        [string]$Backup,
+        [string[]]$Names,
+        [string]$InstallDirectory,
+        [string]$ExpectedVersion
+    )
+
+    foreach ($name in $Names) {
+        try {
+            Copy-Item -LiteralPath (Join-Path $Backup $name) `
+                      -Destination (Join-Path $InstallDirectory $name) `
+                      -Force -ErrorAction Stop
+        } catch {
+            Write-Log "FAIL  cannot restore $name : $($_.Exception.Message)"
+        }
+    }
+
+    $verified = $true
+    foreach ($name in $Names) {
+        try {
+            $snapshotHash = (Get-FileHash -LiteralPath (Join-Path $Backup $name) `
+                                         -Algorithm SHA256 -ErrorAction Stop).Hash
+            $restoredHash = (Get-FileHash -LiteralPath (Join-Path $InstallDirectory $name) `
+                                         -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($snapshotHash -ne $restoredHash) {
+                throw "restored file does not match its snapshot"
+            }
+        } catch {
+            Write-Log "FAIL  restored $name did not verify: $($_.Exception.Message)"
+            $verified = $false
+        }
+    }
+
+    $restoredVersion = Get-UvVersion (Join-Path $InstallDirectory "uv.exe")
+    if ($restoredVersion -ne $ExpectedVersion) {
+        Write-Log "FAIL  restored uv reports '$restoredVersion', expected $ExpectedVersion"
+        $verified = $false
+    }
+    return $verified
+}
+
 function Invoke-UvUpdateCore {
     $uvExe     = Join-Path $installDir "uv.exe"
     $installed = Get-UvVersion $uvExe
@@ -121,6 +163,11 @@ function Invoke-UvUpdateCore {
     }
 
     $tmp = Join-Path $env:TEMP ("uv-update-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    $backup = $null
+    $preserveBackup = $false
+    $replacementStarted = $false
+    $rollbackComplete = $false
+    $committed = $false
     try {
         New-Item -ItemType Directory -Force -Path $tmp | Out-Null
         $dlOut = Join-Path $tmp "pip.out"
@@ -207,13 +254,22 @@ function Invoke-UvUpdateCore {
         }
         Write-Log "  signature and signer match installed uv.exe; staged version verified"
 
-        # Keep a temporary copy for best-effort recovery if a file replacement fails.
-        $backup = Join-Path $tmp "backup"
-        New-Item -ItemType Directory -Force -Path $backup | Out-Null
+        # Keep the recovery snapshot outside the temporary download directory.
+        $recoveryRoot = Join-Path $env:USERPROFILE ".uv\recovery"
+        New-Item -ItemType Directory -Force -Path $recoveryRoot -ErrorAction Stop | Out-Null
+        $backup = Join-Path $recoveryRoot ("uv-update-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
         foreach ($name in $exeNames) {
             try {
                 Copy-Item -LiteralPath (Join-Path $installDir $name) `
                           -Destination (Join-Path $backup $name) -Force -ErrorAction Stop
+                $originalHash = (Get-FileHash -LiteralPath (Join-Path $installDir $name) `
+                                              -Algorithm SHA256 -ErrorAction Stop).Hash
+                $snapshotHash = (Get-FileHash -LiteralPath (Join-Path $backup $name) `
+                                              -Algorithm SHA256 -ErrorAction Stop).Hash
+                if ($originalHash -ne $snapshotHash) {
+                    throw "snapshot does not match the installed file"
+                }
             } catch {
                 Write-Log "FAIL  cannot snapshot $name : $($_.Exception.Message)"
                 Write-Log "      nothing was replaced; uv stays at $installed"
@@ -221,27 +277,24 @@ function Invoke-UvUpdateCore {
             }
         }
 
-        $replaced = @()
+        $replacementStarted = $true
         foreach ($name in $exeNames) {
             try {
                 Move-Item -LiteralPath (Join-Path $tmp $name) `
                           -Destination (Join-Path $installDir $name) `
                           -Force -ErrorAction Stop
-                $replaced += $name
             } catch {
                 # A running executable may be locked; report the failed replacement.
                 Write-Log "FAIL  cannot replace $name : $($_.Exception.Message)"
-                foreach ($done in $replaced) {
-                    try {
-                        Copy-Item -LiteralPath (Join-Path $backup $done) `
-                                  -Destination (Join-Path $installDir $done) `
-                                  -Force -ErrorAction Stop
-                        Write-Log "      rolled back $done"
-                    } catch {
-                        Write-Log "      could not roll back $done : $($_.Exception.Message)"
-                    }
+                $preserveBackup = $true
+                $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+                    -InstallDirectory $installDir -ExpectedVersion $installed
+                if ($rollbackComplete) {
+                    $preserveBackup = $false
+                    Write-Log "      rollback verified; uv restored to $installed"
+                } else {
+                    Write-Log "      recovery snapshot retained at $backup"
                 }
-                Write-Log "      uv stays at $((Get-UvVersion $uvExe)) until the next run"
                 return 1
             }
         }
@@ -249,13 +302,61 @@ function Invoke-UvUpdateCore {
         $after = Get-UvVersion $uvExe
         if ($after -ne $available) {
             Write-Log "FAIL  after replace uv reports '$after', expected '$available'"
+            $preserveBackup = $true
+            $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+                -InstallDirectory $installDir -ExpectedVersion $installed
+            if ($rollbackComplete) {
+                $preserveBackup = $false
+                Write-Log "      rollback verified; uv restored to $installed"
+            } else {
+                Write-Log "      recovery snapshot retained at $backup"
+            }
             return 1
         }
 
+        foreach ($name in $exeNames) {
+            $sig = Get-AuthenticodeSignature -FilePath (Join-Path $installDir $name)
+            if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate -or
+                $sig.SignerCertificate.Thumbprint -ne $expectedSigner) {
+                Write-Log "FAIL  installed '$name' signature or signer did not verify"
+                $preserveBackup = $true
+                $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+                    -InstallDirectory $installDir -ExpectedVersion $installed
+                if ($rollbackComplete) {
+                    $preserveBackup = $false
+                    Write-Log "      rollback verified; uv restored to $installed"
+                } else {
+                    Write-Log "      recovery snapshot retained at $backup"
+                }
+                return 1
+            }
+        }
+
+        $committed = $true
         Write-Log "OK    upgraded $installed -> $after"
         return 0
     } finally {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        if ($replacementStarted -and -not $committed -and -not $rollbackComplete -and
+            $backup -and (Test-Path -LiteralPath $backup)) {
+            Write-Log "FAIL  update did not complete; attempting recovery from snapshot"
+            $preserveBackup = $true
+            $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+                -InstallDirectory $installDir -ExpectedVersion $installed
+            if ($rollbackComplete) {
+                $preserveBackup = $false
+                Write-Log "      rollback verified; uv restored to $installed"
+            } else {
+                Write-Log "      recovery snapshot retained at $backup"
+            }
+        }
+        if ($backup -and (Test-Path -LiteralPath $backup) -and -not $preserveBackup) {
+            try {
+                Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Log "WARN  could not remove recovery snapshot $backup : $($_.Exception.Message)"
+            }
+        }
     }
 }
 
@@ -507,27 +608,39 @@ function Update-PythonInterpreter {
 
     $res = Invoke-UvCommand -Arguments $uvArgs -TimeoutSec $PythonUpgradeTimeoutSec
     if ($res.TimedOut) {
-        Write-Log "WARN  interpreter upgrade timed out after ${PythonUpgradeTimeoutSec}s and was killed"
-        Write-Log "        the old version is still installed and untouched"
-        return 0
+        Write-Log "FAIL  interpreter upgrade timed out after ${PythonUpgradeTimeoutSec}s and was killed"
+        Write-Log "        inspect uv-managed Python versions before retrying"
+        return 1
     }
     $code = $res.ExitCode
 
-    # Python upgrades are best-effort; report a failed attempt and retry later.
     if ($code -ne 0) {
-        Write-Log "WARN  interpreter upgrade returned $code; left as-is, will retry next run"
-        return 0
+        Write-Log "FAIL  interpreter upgrade returned $code; inspect its state before retrying"
+        return 1
     }
 
     $afterJunction = Get-UvJunction | Where-Object { $_.Name -match "^cpython-$([regex]::Escape($PythonVersion))-" } |
                      Select-Object -First 1
     if (-not $afterJunction) {
-        Write-Log "WARN  the cpython-$PythonVersion junction is gone after the upgrade"
-        return 0
+        Write-Log "FAIL  the cpython-$PythonVersion junction is missing after the upgrade"
+        return 1
     }
     $after = Split-Path $afterJunction.Target -Leaf
 
-    $reported = ((& python -c "import sys;print(sys.version.split()[0])" 2>&1) | Out-String).Trim()
+    $targetPython = Join-Path $afterJunction.FullName "python.exe"
+    if (-not (Test-Path -LiteralPath $targetPython)) {
+        Write-Log "FAIL  the cpython-$PythonVersion junction has no python.exe after the upgrade"
+        return 1
+    }
+    $reported = ((& $targetPython -c "import sys;print(sys.version.split()[0])" 2>&1) | Out-String).Trim()
+    $pythonExitCode = $LASTEXITCODE
+    $patch = Get-PatchOf $after
+    $expectedPythonVersion = if ($patch) { "$($patch.Minor).$($patch.Patch)" } else { $null }
+    if ($pythonExitCode -ne 0 -or -not $expectedPythonVersion -or $reported -ne $expectedPythonVersion) {
+        Write-Log "FAIL  upgraded interpreter verification failed: exit=$pythonExitCode, reported='$reported', expected='$expectedPythonVersion'"
+        return 1
+    }
+
     if ($beforeVer -eq $after) {
         Write-Log "OK    interpreter already current ($reported)"
     } else {

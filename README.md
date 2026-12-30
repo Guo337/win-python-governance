@@ -42,10 +42,13 @@ The script can also upgrade one Python patch line (default `3.13`). Before
 doing so, it scans for virtual environments whose `pyvenv.cfg` points directly
 to a patch-version directory. If any are found, it skips the interpreter
 upgrade unless `-RepairVenvHome` was explicitly supplied. After the Python
-upgrade command succeeds and the updated junction is readable, it removes
-older patch releases of that same minor line through `uv python uninstall`,
-then checks the `CPython\3.13` registry bridge against the versionless uv
-junction.
+upgrade command succeeds, it verifies that the updated junction's `python.exe`
+reports the expected patch version before removing older patch releases of the
+same minor line through `uv python uninstall`. It then checks the
+`CPython\3.13` registry bridge against the versionless uv junction.
+If replacement or final verification of the uv binaries fails, the updater
+restores the pre-update files; a snapshot is retained under
+`%USERPROFILE%\.uv\recovery\` if restoration cannot be verified.
 
 Preview without downloading or changing installed state:
 
@@ -88,15 +91,16 @@ retains the most recent 500 lines.
 |---|---|
 | `OK` | uv is already current, uv was upgraded, or the Python patch check completed. Read the full line for the specific result. |
 | `SKIP` | A phase was disabled, a pinned venv blocked interpreter upgrade, or the configured Python junction was absent. Some `SKIP` outcomes return exit code 0. |
-| `WARN` | A recoverable condition was reported, including an unsuccessful or timed-out Python upgrade. These cases can still leave the overall exit code at 0. |
-| `FAIL` | uv download/validation/replacement failed, a required command was unavailable, or bridge repair/verification failed. |
+| `WARN` | A non-fatal condition was reported, such as a Python patch cleanup problem or a `pymanager.json` warning. Some warnings can still leave the overall exit code at 0. |
+| `FAIL` | uv download/validation/replacement failed, Python upgrade or post-upgrade verification failed, a required command was unavailable, or bridge repair/verification failed. |
 | `DRYRUN` | The script described an action without applying it. |
 | `BRIDGE` | Bridge repair or end-to-end `py` path verification. |
 | `FIX` / `CLEAN` | A venv home was rewritten or an older interpreter was uninstalled. |
 
 Do not use `LastTaskResult = 0` alone as proof that every phase updated
-successfully. In particular, inspect `WARN` and `SKIP` lines for Python
-interpreter work.
+successfully. Inspect `WARN` and `SKIP` lines for cleanup, configuration, and
+intentionally skipped interpreter work; a failed or timed-out Python upgrade
+is recorded as `FAIL` and returns a nonzero result.
 
 ## Update policy
 
@@ -111,8 +115,8 @@ interpreter work.
 
 The implementation and operational policy are described in
 [`docs/04-更新策略.md`](docs/04-更新策略.md). Its current source-level limits
-are documented there, including the best-effort nature of rollback and
-warning-only Python upgrade failures.
+are documented there, including how the updater verifies rollback and reports
+Python upgrade failures.
 
 ## Guides
 
