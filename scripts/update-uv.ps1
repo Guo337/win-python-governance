@@ -13,10 +13,12 @@
 #
 # Runs unattended from Task Scheduler; output appended to ~/.uv/logs/auto-update.log
 #
-# -DryRun            report what would change, change nothing
+# -DryRun            report what would change, make no system changes (still logs)
 # -NoUvUpdate        skip the uv binary update
 # -NoPythonUpgrade   skip the interpreter patch upgrade
 # -RepairVenvHome    rewrite venvs that pin a patch version to the junction
+# -VenvScanRoots     additional roots to scan for patch-pinned virtual environments
+# -VenvScanDepth     recursive search depth for each venv scan root (default: 4)
 #
 # -IndexUrl / -PythonMirror are left empty by default, which means "whatever
 # pip / uv are configured to use". In mainland China the default PyPI is slow or
@@ -34,6 +36,9 @@ param(
     [string]$PythonMirror = "",
     [string]$PythonVersion = "3.13",
     [int]$PythonUpgradeTimeoutSec = 180,
+    [string[]]$VenvScanRoots = @(),
+    [ValidateRange(1, 32)]
+    [int]$VenvScanDepth = 4,
     [switch]$DryRun,
     [switch]$NoUvUpdate,
     [switch]$NoPythonUpgrade,
@@ -191,6 +196,13 @@ function Invoke-UvUpdateCore {
 
         Write-Log "update: $installed -> $available (from $($wheel.Name))"
 
+        $installedSignature = Get-AuthenticodeSignature -FilePath $uvExe
+        if ($installedSignature.Status -ne "Valid" -or -not $installedSignature.SignerCertificate) {
+            Write-Log "FAIL  installed uv.exe signature is '$($installedSignature.Status)'; cannot establish signer trust"
+            return 1
+        }
+        $expectedSigner = $installedSignature.SignerCertificate.Thumbprint
+
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [IO.Compression.ZipFile]::OpenRead($wheel.FullName)
         try {
@@ -209,9 +221,8 @@ function Invoke-UvUpdateCore {
             $zip.Dispose()
         }
 
-        # The staged binary must report the version the wheel claims and carry
-        # a valid Authenticode signature. Either check failing means the
-        # download is not trustworthy, so leave the installed copy untouched.
+        # The staged binary must report the wheel's version and carry a valid
+        # signature from the currently installed uv publisher.
         $stagedVersion = Get-UvVersion (Join-Path $tmp "uv.exe")
         if ($stagedVersion -ne $available) {
             Write-Log "FAIL  staged uv reports '$stagedVersion', wheel claims '$available'; aborting"
@@ -224,8 +235,12 @@ function Invoke-UvUpdateCore {
                 Write-Log "FAIL  '$name' signature is '$($sig.Status)', not Valid; aborting"
                 return 1
             }
+            if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $expectedSigner) {
+                Write-Log "FAIL  '$name' signer does not match the installed uv.exe signer; aborting"
+                return 1
+            }
         }
-        Write-Log "  signature OK, staged version verified"
+        Write-Log "  signature and signer match installed uv.exe; staged version verified"
 
         # Snapshot the current binaries so a partial replacement can be undone;
         # ending up with uv 0.13.13 and uvx 0.13.5 would be worse than staying
@@ -315,24 +330,25 @@ function Get-UvJunction {
 
 function Set-PyBridge([string]$Prefix, [string]$MajorMinor) {
     $installPath = Join-Path $bridgeKey "InstallPath"
-    New-Item -Path $installPath -Force | Out-Null
-    Set-ItemProperty -Path $bridgeKey   -Name "DisplayName"     -Value "CPython $MajorMinor (uv)"
-    Set-ItemProperty -Path $bridgeKey   -Name "SysVersion"      -Value $MajorMinor
-    Set-ItemProperty -Path $bridgeKey   -Name "SysArchitecture" -Value "64bit"
-    Set-ItemProperty -Path $bridgeKey   -Name "SupportUrl"      -Value "https://github.com/astral-sh/uv"
-    Set-ItemProperty -Path $bridgeKey   -Name "_Note"           -Value "Hand-made PEP 514 bridge: lets py resolve uv-managed CPython. InstallPath points at the cpython-$MajorMinor-* junction so patch upgrades need no edit. Do not delete. See ~\.uv\README.md"
-    Set-ItemProperty -Path $installPath -Name "(default)"               -Value $Prefix
-    Set-ItemProperty -Path $installPath -Name "ExecutablePath"          -Value (Join-Path $Prefix "python.exe")
-    Set-ItemProperty -Path $installPath -Name "WindowedExecutablePath"  -Value (Join-Path $Prefix "pythonw.exe")
+    New-Item -Path $installPath -Force -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $bridgeKey   -Name "DisplayName"     -Value "CPython $MajorMinor (uv)" -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $bridgeKey   -Name "SysVersion"      -Value $MajorMinor -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $bridgeKey   -Name "SysArchitecture" -Value "64bit" -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $bridgeKey   -Name "SupportUrl"      -Value "https://github.com/astral-sh/uv" -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $bridgeKey   -Name "_Note"           -Value "Hand-made PEP 514 bridge: lets py resolve uv-managed CPython. InstallPath points at the cpython-$MajorMinor-* junction so patch upgrades need no edit. Do not delete. See ~\.uv\README.md" -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $installPath -Name "(default)"              -Value $Prefix -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $installPath -Name "ExecutablePath"         -Value (Join-Path $Prefix "python.exe") -ErrorAction Stop | Out-Null
+    Set-ItemProperty -Path $installPath -Name "WindowedExecutablePath" -Value (Join-Path $Prefix "pythonw.exe") -ErrorAction Stop | Out-Null
 }
 
 function Set-ManagerDefaultTag([string]$Tag) {
     if (-not (Test-Path $managerConfig)) { return $false }
     try {
-        $cfg = Get-Content $managerConfig -Raw | ConvertFrom-Json
+        $cfg = Get-Content $managerConfig -Raw -ErrorAction Stop | ConvertFrom-Json
         if ($cfg.default_tag -eq $Tag) { return $false }
+        if ($DryRun) { return $true }
         $cfg.default_tag = $Tag
-        $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $managerConfig -Encoding UTF8
+        $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $managerConfig -Encoding UTF8 -ErrorAction Stop
         return $true
     } catch {
         Write-Log "WARN  cannot update pymanager.json: $($_.Exception.Message)"
@@ -342,64 +358,71 @@ function Set-ManagerDefaultTag([string]$Tag) {
 
 function Repair-PyBridge {
     $junctions = Get-UvJunction
-    if ($junctions.Count -eq 0) {
-        Write-Log "BRIDGE  no uv junction found under $bridgeRoot; skipping"
+    $targetJunction = $junctions |
+                      Where-Object { $_.Name -match "^cpython-$([regex]::Escape($bridgeTag))-" } |
+                      Select-Object -First 1
+    if (-not $targetJunction) {
+        Write-Log "BRIDGE  no cpython-$bridgeTag junction found under $bridgeRoot; refusing cross-version fallback"
         if (Test-Path $bridgeKey) {
-            Write-Log "BRIDGE  removing dangling $bridgeCompany\$bridgeTag - uv has no 3.x runtime"
-            Remove-Item $bridgeKey -Recurse -Force -ErrorAction SilentlyContinue
+            if ($DryRun) {
+                Write-Log "DRYRUN  would remove stale $bridgeCompany\$bridgeTag registration"
+            } else {
+                try {
+                    Remove-Item $bridgeKey -Recurse -Force -ErrorAction Stop
+                    Write-Log "BRIDGE  removed stale $bridgeCompany\$bridgeTag registration"
+                } catch {
+                    Write-Log "FAIL  cannot remove stale bridge registration: $($_.Exception.Message)"
+                    return 1
+                }
+            }
         }
         return 0
     }
 
     $registered = $null
-    $live = $false
     if (Test-Path $bridgeKey) {
         $registered = (Get-ItemProperty (Join-Path $bridgeKey "InstallPath") -ErrorAction SilentlyContinue)."(default)"
-        if ($registered) {
-            $live = Test-Path (Join-Path $registered "python.exe")
-        }
     }
-
-    if ($live) {
-        # Re-register only when the shape drifted; otherwise leave it alone.
-        if (-not $registered.StartsWith($bridgeRoot)) {
-            Write-Log "BRIDGE  registration points outside the uv tree: $registered"
-            $live = $false
-        }
-    }
+    $expectedPath = $targetJunction.FullName.TrimEnd([char[]]@('\', '/'))
+    $registeredPath = if ($registered) { $registered.TrimEnd([char[]]@('\', '/')) } else { $null }
+    $matchesJunction = $registeredPath -and
+        [string]::Equals($registeredPath, $expectedPath, [StringComparison]::OrdinalIgnoreCase)
+    $live = $matchesJunction -and (Test-Path (Join-Path $expectedPath "python.exe"))
 
     if (-not $live) {
-        $pick = $junctions | Where-Object { $_.Name -match "^cpython-$([regex]::Escape($bridgeTag))-" } |
-                Select-Object -First 1
-        if (-not $pick) { $pick = $junctions | Select-Object -First 1 }
-
-        $majorMinor = $pick.Name -replace '^cpython-(\d+\.\d+)-.*$', '$1'
-        Write-Log "BRIDGE  rebuilding $bridgeCompany\$bridgeTag -> $($pick.Name)"
-        try {
-            Set-PyBridge -Prefix $pick.FullName -MajorMinor $majorMinor
-        } catch {
-            Write-Log "FAIL  cannot write the bridge key: $($_.Exception.Message)"
-            return 1
-        }
-        if ($majorMinor -ne $bridgeTag) {
-            Write-Log "BRIDGE  WARN  registered runtime is $majorMinor, not $bridgeTag - rerun scripts/notes"
-        }
-        if (Set-ManagerDefaultTag $majorMinor) {
-            Write-Log "BRIDGE  updated pymanager default_tag -> $majorMinor"
+        if ($DryRun) {
+            Write-Log "DRYRUN  would register $bridgeCompany\$bridgeTag -> $($targetJunction.Name)"
+        } else {
+            Write-Log "BRIDGE  rebuilding $bridgeCompany\$bridgeTag -> $($targetJunction.Name)"
+            try {
+                Set-PyBridge -Prefix $targetJunction.FullName -MajorMinor $bridgeTag
+            } catch {
+                Write-Log "FAIL  cannot write the bridge key: $($_.Exception.Message)"
+                return 1
+            }
         }
     } else {
         Write-Log "BRIDGE  OK    $bridgeCompany\$bridgeTag -> $registered"
     }
 
-    # Prove it end to end. `py` reporting a path outside the uv tree would mean
-    # an official CPython crept in and the bridge is no longer the one in use.
+    if (Set-ManagerDefaultTag $bridgeTag) {
+        if ($DryRun) {
+            Write-Log "DRYRUN  would set pymanager default_tag -> $bridgeTag"
+        } else {
+            Write-Log "BRIDGE  updated pymanager default_tag -> $bridgeTag"
+        }
+    }
+
+    # Prove end to end that `py` resolves to this exact junction executable.
     $exe = ((& py -c "import sys;print(sys.executable)" 2>&1) | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $exe) {
         Write-Log "WARN  'py' does not launch: $exe"
         return 1
     }
-    if ($exe -notlike "$bridgeRoot*") {
-        Write-Log "WARN  'py' resolves outside the uv tree: $exe"
+    $expectedExe = Join-Path $expectedPath "python.exe"
+    $resolvedExe = $exe.TrimEnd([char[]]@('\', '/'))
+    if (-not [string]::Equals($resolvedExe, $expectedExe, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Log "WARN  'py' resolves to $exe, expected $expectedExe"
         return 1
     }
     Write-Log "BRIDGE  OK    py -> $exe"
@@ -421,22 +444,38 @@ function Repair-PyBridge {
 
 function Get-PinnedVenvs {
     $pinned = @()
-    $roots = @($env:USERPROFILE)
+    $roots = @($env:USERPROFILE) + @($VenvScanRoots)
+    $roots = @($roots |
+        Where-Object { $_ } |
+        ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) } |
+        Select-Object -Unique)
+    $cfgs = @()
+    Write-Log "venv guard: roots=$($roots -join '; ') depth=$VenvScanDepth"
     foreach ($root in $roots) {
-        if (-not (Test-Path $root)) { continue }
-        $cfgs = Get-ChildItem $root -Recurse -Depth 4 -Filter "pyvenv.cfg" -File -Force -ErrorAction SilentlyContinue |
-                Where-Object {
-                    $_.FullName -notmatch '\\AppData\\|\\\.uv\\cache\\|\\node_modules\\|\\\.git\\|\\Windows\\'
-                }
-        foreach ($cfg in $cfgs) {
-            $homePath = (Get-Content $cfg.FullName -ErrorAction SilentlyContinue |
-                     Where-Object { $_ -match '^home\s*=' }) -replace '^home\s*=\s*', ''
-            if ($homePath -and $homePath -match 'uv\\python\\cpython-\d+\.\d+\.\d+-') {
-                $pinned += [pscustomobject]@{
-                    Venv = Split-Path $cfg.FullName -Parent
-                    Home = $homePath
-                    Cfg  = $cfg.FullName
-                }
+        if (-not (Test-Path $root)) {
+            Write-Log "WARN  venv scan root not found: $root"
+            continue
+        }
+        $excludePattern = '\\\.uv\\cache\\|\\node_modules\\|\\\.git\\|\\Windows\\'
+        $isProfileRoot = [string]::Equals(
+            $root.TrimEnd([char[]]@('\', '/')),
+            $env:USERPROFILE.TrimEnd([char[]]@('\', '/')),
+            [StringComparison]::OrdinalIgnoreCase
+        )
+        if ($isProfileRoot) { $excludePattern = '\\AppData\\|' + $excludePattern }
+        $cfgs += Get-ChildItem $root -Recurse -Depth $VenvScanDepth -Filter "pyvenv.cfg" -File -Force -ErrorAction SilentlyContinue |
+                 Where-Object {
+                     $_.FullName -notmatch $excludePattern
+                 }
+    }
+    foreach ($cfg in ($cfgs | Sort-Object -Property FullName -Unique)) {
+        $homePath = (Get-Content $cfg.FullName -ErrorAction SilentlyContinue |
+                 Where-Object { $_ -match '^home\s*=' }) -replace '^home\s*=\s*', ''
+        if ($homePath -and $homePath -match 'uv\\python\\cpython-\d+\.\d+\.\d+-') {
+            $pinned += [pscustomobject]@{
+                Venv = Split-Path $cfg.FullName -Parent
+                Home = $homePath
+                Cfg  = $cfg.FullName
             }
         }
     }
