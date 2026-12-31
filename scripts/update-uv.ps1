@@ -1,4 +1,4 @@
-﻿# Maintain the user's standalone uv binaries, Python patch line, and py bridge.
+# Maintain the user's standalone uv binaries, Python patch line, and py bridge.
 # Task registration is managed separately; output is written to the uv log.
 #
 # -DryRun             Preview actions; the log and read-only py check still run.
@@ -7,7 +7,7 @@
 # -RepairVenvHome     Allow rewriting discovered venv home paths.
 # -VenvScanRoots      Add roots to the default venv scan.
 # -VenvScanDepth      Scan depth for each root (default 4).
-# -IndexUrl           pip index for downloading the uv wheel.
+# -IndexUrl           pip index for the uv wheel fallback.
 # -PythonMirror       uv mirror for Python downloads.
 
 param(
@@ -95,13 +95,12 @@ function Compare-Version([string]$A, [string]$B) {
     return 0
 }
 
-# Return 0 for a completed or skipped binary update; return 1 on update failure.
-function Invoke-UvUpdate {
+# PyPI wheel fallback; any attempted self-update must be restored before this runs.
+function Invoke-UvWheelUpdate {
     try {
-        return Invoke-UvUpdateCore
+        return Invoke-UvWheelUpdateCore
     } catch {
-        # Surface unexpected terminating errors to Task Scheduler.
-        Write-Log "FAIL  unexpected error: $($_.Exception.Message)"
+        Write-Log "FAIL  unexpected PyPI fallback error: $($_.Exception.Message)"
         return 1
     }
 }
@@ -148,7 +147,198 @@ function Restore-UvSnapshot {
     return $verified
 }
 
-function Invoke-UvUpdateCore {
+function Get-UvExecutableVersion([string]$Exe) {
+    try {
+        $raw = (& $Exe --version 2>&1 | Out-String).Trim()
+        $code = $LASTEXITCODE
+        if ($code -eq 0 -and $raw -match '^(?:uv|uvx|uvw)\s+(\d+\.\d+\.\d+)') {
+            return $Matches[1]
+        }
+    } catch { }
+    return $null
+}
+
+function Test-UvInstallation {
+    param(
+        [string]$ExpectedSigner,
+        [string]$ExpectedVersion,
+        [switch]$AsWarning
+    )
+
+    $level = if ($AsWarning) { "WARN " } else { "FAIL " }
+    $verified = $true
+    foreach ($name in $exeNames) {
+        $path = Join-Path $installDir $name
+        $signature = Get-AuthenticodeSignature -FilePath $path
+        if ($signature.Status -ne "Valid" -or -not $signature.SignerCertificate -or
+            $signature.SignerCertificate.Thumbprint -ne $ExpectedSigner) {
+            Write-Log "$level installed '$name' signature or signer did not verify"
+            $verified = $false
+            continue
+        }
+        $version = Get-UvExecutableVersion $path
+        if (-not $version -or $version -ne $ExpectedVersion) {
+            Write-Log "$level installed '$name' reports '$version', expected '$ExpectedVersion'"
+            $verified = $false
+        }
+    }
+    return $verified
+}
+
+function New-UvSnapshot {
+    param([string]$ExpectedVersion)
+
+    $recoveryRoot = Join-Path $env:USERPROFILE ".uv\recovery"
+    $backup = $null
+    try {
+        New-Item -ItemType Directory -Force -Path $recoveryRoot -ErrorAction Stop | Out-Null
+        $backup = Join-Path $recoveryRoot ("uv-update-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
+        foreach ($name in $exeNames) {
+            $source = Join-Path $installDir $name
+            $snapshot = Join-Path $backup $name
+            Copy-Item -LiteralPath $source -Destination $snapshot -Force -ErrorAction Stop
+            $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash
+            $snapshotHash = (Get-FileHash -LiteralPath $snapshot -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($sourceHash -ne $snapshotHash) {
+                throw "snapshot does not match $name"
+            }
+        }
+        if ((Get-UvVersion (Join-Path $backup "uv.exe")) -ne $ExpectedVersion) {
+            throw "snapshot uv.exe does not report $ExpectedVersion"
+        }
+        return $backup
+    } catch {
+        Write-Log "FAIL  cannot create a verified uv snapshot: $($_.Exception.Message)"
+        if ($backup -and (Test-Path -LiteralPath $backup)) {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        return $null
+    }
+}
+
+function Invoke-UvSelfUpdate {
+    $uvExe = Join-Path $installDir "uv.exe"
+    $installed = Get-UvVersion $uvExe
+    if (-not $installed) {
+        Write-Log "WARN  cannot run the installed uv.exe; self-update is unavailable"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $true }
+    }
+
+    $signature = Get-AuthenticodeSignature -FilePath $uvExe
+    if ($signature.Status -ne "Valid" -or -not $signature.SignerCertificate) {
+        Write-Log "WARN  installed uv.exe signer cannot be trusted; skipping self-update"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $true }
+    }
+    $expectedSigner = $signature.SignerCertificate.Thumbprint
+    if (-not (Test-UvInstallation -ExpectedSigner $expectedSigner -ExpectedVersion $installed -AsWarning)) {
+        Write-Log "WARN  installed uv executables are inconsistent; skipping self-update"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $true }
+    }
+
+    $backup = New-UvSnapshot -ExpectedVersion $installed
+    if (-not $backup) {
+        Write-Log "WARN  self-update skipped because a recovery snapshot could not be verified"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $true }
+    }
+    Write-Log "SELF  saved uv recovery snapshot at $backup"
+
+    $previousDownloadUrl = $env:UV_DOWNLOAD_URL
+    $hadDownloadUrl = Test-Path Env:UV_DOWNLOAD_URL
+    $result = $null
+    try {
+        $env:UV_DOWNLOAD_URL = "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease/"
+        Write-Log "SELF  running uv self update with USTC as the installer payload source"
+        $result = Invoke-UvCommand -Arguments @("self", "update") `
+            -TimeoutSec 300 -ExecutablePath $uvExe
+    } catch {
+        Write-Log "WARN  uv self update could not complete: $($_.Exception.Message)"
+    } finally {
+        if ($hadDownloadUrl) {
+            $env:UV_DOWNLOAD_URL = $previousDownloadUrl
+        } else {
+            Remove-Item Env:UV_DOWNLOAD_URL -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($result -and $result.TimedOut) {
+        Write-Log "FAIL  uv self update timed out; snapshot retained at $backup"
+        Write-Log "      fallback is disabled because the installer process may still be active"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $false }
+    }
+
+    if ($result -and $result.ExitCode -eq 0) {
+        $after = Get-UvVersion $uvExe
+        if ($after -and (Compare-Version $after $installed) -ge 0 -and
+            (Test-UvInstallation -ExpectedSigner $expectedSigner -ExpectedVersion $after -AsWarning)) {
+            if ($after -eq $installed) {
+                Write-Log "OK    uv self update reports $after; all three executables verified"
+            } else {
+                Write-Log "OK    uv self update upgraded $installed -> $after; all three executables verified"
+            }
+            try {
+                Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Log "WARN  could not remove recovery snapshot $backup : $($_.Exception.Message)"
+            }
+            return [pscustomobject]@{ ExitCode = 0; SafeToFallback = $false }
+        }
+        Write-Log "WARN  uv self update returned success but post-update verification failed"
+    } elseif ($result) {
+        Write-Log "WARN  uv self update returned $($result.ExitCode)"
+    } else {
+        Write-Log "WARN  uv self update could not be started"
+    }
+
+    $restored = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+        -InstallDirectory $installDir -ExpectedVersion $installed
+    if (-not $restored) {
+        Write-Log "FAIL  cannot verify recovery; snapshot retained at $backup"
+        return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $false }
+    }
+    try {
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Log "WARN  could not remove verified recovery snapshot $backup : $($_.Exception.Message)"
+    }
+    Write-Log "WARN  original uv files restored; proceeding to the PyPI fallback"
+    return [pscustomobject]@{ ExitCode = 1; SafeToFallback = $true }
+}
+
+function Invoke-UvUpdate {
+    try {
+        $selfResult = Invoke-UvSelfUpdate
+        if ($selfResult.ExitCode -eq 0) { return 0 }
+        if (-not $selfResult.SafeToFallback) {
+            $script:UvUpdateSafeToContinue = $false
+            return 1
+        }
+
+        Write-Log "FALLBACK  trying the configured PyPI wheel source"
+        $fallbackResult = Invoke-UvWheelUpdate
+        $currentVersion = Get-UvVersion (Join-Path $installDir "uv.exe")
+        $currentSignature = Get-AuthenticodeSignature -FilePath (Join-Path $installDir "uv.exe")
+        $installationVerified = $currentVersion -and $currentSignature.Status -eq "Valid" -and
+            $currentSignature.SignerCertificate -and
+            (Test-UvInstallation -ExpectedSigner $currentSignature.SignerCertificate.Thumbprint `
+                                 -ExpectedVersion $currentVersion -AsWarning)
+        if (-not $installationVerified) {
+            $script:UvUpdateSafeToContinue = $false
+            Write-Log "FAIL  uv files are not verified after the update attempts"
+            return 1
+        }
+        if ($fallbackResult -ne 0) {
+            Write-Log "WARN  uv update failed, but the installed executables remain verified"
+        }
+        return $fallbackResult
+    } catch {
+        $script:UvUpdateSafeToContinue = $false
+        Write-Log "FAIL  unexpected uv update error: $($_.Exception.Message)"
+        return 1
+    }
+}
+
+function Invoke-UvWheelUpdateCore {
     $uvExe     = Join-Path $installDir "uv.exe"
     $installed = Get-UvVersion $uvExe
     if (-not $installed) {
@@ -202,19 +392,33 @@ function Invoke-UvUpdateCore {
         }
         $available = $Matches[1]
 
-        if ((Compare-Version $available $installed) -le 0) {
-            Write-Log "OK    already up to date ($installed); newest found $available, nothing to do"
-            return 0
-        }
-
-        Write-Log "update: $installed -> $available (from $($wheel.Name))"
-
         $installedSignature = Get-AuthenticodeSignature -FilePath $uvExe
         if ($installedSignature.Status -ne "Valid" -or -not $installedSignature.SignerCertificate) {
             Write-Log "FAIL  installed uv.exe signature is '$($installedSignature.Status)'; cannot establish signer trust"
             return 1
         }
         $expectedSigner = $installedSignature.SignerCertificate.Thumbprint
+        $versionComparison = Compare-Version $available $installed
+        $installationVerified = Test-UvInstallation -ExpectedSigner $expectedSigner `
+            -ExpectedVersion $installed -AsWarning
+
+        if ($versionComparison -lt 0) {
+            if ($installationVerified) {
+                Write-Log "OK    installed version $installed is newer than wheel $available; nothing to do"
+                return 0
+            }
+            Write-Log "FAIL  wheel $available is older than inconsistent installed binaries $installed"
+            return 1
+        }
+        if ($versionComparison -eq 0 -and $installationVerified) {
+            Write-Log "OK    already up to date ($installed); newest found $available, nothing to do"
+            return 0
+        }
+        if ($versionComparison -eq 0) {
+            Write-Log "repair: reinstalling the verified $available wheel to repair inconsistent executables"
+        } else {
+            Write-Log "update: $installed -> $available (from $($wheel.Name))"
+        }
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [IO.Compression.ZipFile]::OpenRead($wheel.FullName)
@@ -242,7 +446,13 @@ function Invoke-UvUpdateCore {
         }
 
         foreach ($name in $exeNames) {
-            $sig = Get-AuthenticodeSignature (Join-Path $tmp $name)
+            $stagedPath = Join-Path $tmp $name
+            $binaryVersion = Get-UvExecutableVersion $stagedPath
+            if ($binaryVersion -ne $available) {
+                Write-Log "FAIL  staged '$name' reports '$binaryVersion', wheel claims '$available'; aborting"
+                return 1
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $stagedPath
             if ($sig.Status -ne "Valid") {
                 Write-Log "FAIL  '$name' signature is '$($sig.Status)', not Valid; aborting"
                 return 1
@@ -314,22 +524,17 @@ function Invoke-UvUpdateCore {
             return 1
         }
 
-        foreach ($name in $exeNames) {
-            $sig = Get-AuthenticodeSignature -FilePath (Join-Path $installDir $name)
-            if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate -or
-                $sig.SignerCertificate.Thumbprint -ne $expectedSigner) {
-                Write-Log "FAIL  installed '$name' signature or signer did not verify"
-                $preserveBackup = $true
-                $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
-                    -InstallDirectory $installDir -ExpectedVersion $installed
-                if ($rollbackComplete) {
-                    $preserveBackup = $false
-                    Write-Log "      rollback verified; uv restored to $installed"
-                } else {
-                    Write-Log "      recovery snapshot retained at $backup"
-                }
-                return 1
+        if (-not (Test-UvInstallation -ExpectedSigner $expectedSigner -ExpectedVersion $available)) {
+            $preserveBackup = $true
+            $rollbackComplete = Restore-UvSnapshot -Backup $backup -Names $exeNames `
+                -InstallDirectory $installDir -ExpectedVersion $installed
+            if ($rollbackComplete) {
+                $preserveBackup = $false
+                Write-Log "      rollback verified; uv restored to $installed"
+            } else {
+                Write-Log "      recovery snapshot retained at $backup"
             }
+            return 1
         }
 
         $committed = $true
@@ -653,10 +858,14 @@ function Update-PythonInterpreter {
 
 # Run uv commands with captured output, an explicit timeout, and a real exit code.
 function Invoke-UvCommand {
-    param([string[]]$Arguments, [int]$TimeoutSec = 180)
+    param(
+        [string[]]$Arguments,
+        [int]$TimeoutSec = 180,
+        [string]$ExecutablePath
+    )
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = (Get-Command uv).Source
+    $psi.FileName               = if ($ExecutablePath) { $ExecutablePath } else { (Get-Command uv).Source }
     $psi.Arguments              = ($Arguments | ForEach-Object {
                                       if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
                                   }) -join ' '
@@ -735,28 +944,34 @@ function Remove-SupersededPatches {
     }
 }
 
-$sourceLabel = if ($IndexUrl) { $IndexUrl } else { "pip default (pip.ini)" }
-Write-Log "=== auto-update start (source=$sourceLabel) ==="
+$fallbackSource = if ($IndexUrl) { $IndexUrl } else { "pip default (pip.ini)" }
+Write-Log "=== auto-update start (primary=uv self update/USTC, fallback=$fallbackSource) ==="
+$script:UvUpdateSafeToContinue = $true
 if ($DryRun) { Write-Log "DRYRUN  no change will be made" }
 
 if (-not (Test-MirrorConfigured)) {
-    Write-Log "WARN  no package index configured: -IndexUrl is empty and pip.ini has no index-url"
-    Write-Log "        falling back to the default PyPI, which may be slow or unreachable"
-    Write-Log "        fix: pass -IndexUrl https://<your-mirror>/simple"
+    Write-Log "WARN  no PyPI fallback index configured: -IndexUrl is empty and pip.ini has no index-url"
+    Write-Log "        if self-update fails, pip will use its default PyPI index"
+    Write-Log "        configure -IndexUrl https://<your-mirror>/simple for the fallback"
 }
 
 if ($NoUvUpdate) {
     Write-Log "SKIP  uv binary update (disabled by -NoUvUpdate)"
     $result = 0
 } elseif ($DryRun) {
-    Write-Log "DRYRUN  would check the PyPI index and replace uv/uvx/uvw if newer"
+    Write-Log "DRYRUN  would run uv self update, then use the PyPI wheel fallback if needed"
     $result = 0
 } else {
     $result = Invoke-UvUpdate
 }
 
 # Update the interpreter before checking the bridge that points to its junction.
-$pyResult = Update-PythonInterpreter
+if ($UvUpdateSafeToContinue) {
+    $pyResult = Update-PythonInterpreter
+} else {
+    Write-Log "FAIL  interpreter maintenance skipped because uv executables could not be verified"
+    $pyResult = 1
+}
 if ($pyResult -ne 0 -and $result -eq 0) { $result = $pyResult }
 
 # Check the bridge against the post-update junction state.

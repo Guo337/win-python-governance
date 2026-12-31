@@ -31,12 +31,20 @@ environment. The setup scripts below have distinct side effects:
 ## Updating uv and Python
 
 `scripts/update-uv.ps1` maintains `uv.exe`, `uvx.exe`, and `uvw.exe` in
-`%USERPROFILE%\.local\bin`. It downloads the uv wheel with `pip download`.
-When the wheel is newer, it extracts the three executables, verifies their
-reported version and Authenticode signatures, then replaces the installed
-files. If the installed version is already current, it does not replace the
-files. The wheel is a download source; the script does not install uv into
-`site-packages`.
+`%USERPROFILE%\.local\bin`. It first runs `uv self update`, using USTC's
+latest-release mirror for the installer payload. It snapshots the installed
+executables first, then checks that all three report the same non-decreasing
+version and have valid Authenticode signatures from the existing signer.
+
+If self-update fails after it may have changed files, the script restores and
+verifies the snapshot before trying its PyPI-wheel fallback. If self-update is
+skipped before changing files, it verifies the current files before fallback.
+The fallback downloads the wheel with
+`pip download`, verifies the staged files and signer, then replaces all three.
+If restoration cannot be verified, the script retains the snapshot and stops
+instead of starting another updater. A self-update timeout also retains the
+snapshot and skips the fallback because the installer process may still be
+active. The wheel fallback does not install uv into `site-packages`.
 
 The script can also upgrade one Python patch line (default `3.13`). Before
 doing so, it scans for virtual environments whose `pyvenv.cfg` points directly
@@ -68,7 +76,7 @@ Important parameters:
 | `-RepairVenvHome` | Explicitly repoint discovered patch-pinned uv venvs to their versionless junctions. This edits `pyvenv.cfg`. |
 | `-VenvScanRoots` | Add roots to the default `%USERPROFILE%` scan. |
 | `-VenvScanDepth` | Set recursive scan depth from 1 to 32; default 4. |
-| `-IndexUrl` | Override the package index used for the uv wheel download. |
+| `-IndexUrl` | Override the package index used only by the PyPI-wheel fallback. |
 | `-PythonMirror` | Pass the source mirror to `uv python upgrade`. |
 | `-PythonVersion` | Select the Python major/minor line for interpreter upgrades; default `3.13`. |
 | `-PythonUpgradeTimeoutSec` | Set the interpreter command timeout; default 180 seconds. |
@@ -91,8 +99,9 @@ retains the most recent 500 lines.
 |---|---|
 | `OK` | uv is already current, uv was upgraded, or the Python patch check completed. Read the full line for the specific result. |
 | `SKIP` | A phase was disabled, a pinned venv blocked interpreter upgrade, or the configured Python junction was absent. Some `SKIP` outcomes return exit code 0. |
-| `WARN` | A non-fatal condition was reported, such as a Python patch cleanup problem or a `pymanager.json` warning. Some warnings can still leave the overall exit code at 0. |
-| `FAIL` | uv download/validation/replacement failed, Python upgrade or post-upgrade verification failed, a required command was unavailable, or bridge repair/verification failed. |
+| `WARN` | Self-update failed but the snapshot was restored and the PyPI fallback will run, or a non-fatal condition occurred. |
+| `FAIL` | Both uv update paths failed, recovery could not be verified, Python upgrade or post-upgrade verification failed, a required command was unavailable, or bridge repair/verification failed. |
+| `SELF` / `FALLBACK` | USTC-backed self-update and the configured PyPI-wheel fallback. |
 | `DRYRUN` | The script described an action without applying it. |
 | `BRIDGE` | Bridge repair or end-to-end `py` path verification. |
 | `FIX` / `CLEAN` | A venv home was rewritten or an older interpreter was uninstalled. |
